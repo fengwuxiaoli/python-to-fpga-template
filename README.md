@@ -1,12 +1,13 @@
 # Python-to-FPGA Bitstream Template & Agent Plugin
 
-A ready-to-use **GitHub Template Repository** + **Antigravity Plugin** (`python-to-fpga`) implementing **Path 2: SPEC.md Requirements -> Python Golden Reference -> Synthesizable SystemVerilog RTL -> Vivado Verification -> FPGA Bitstream**.
+A ready-to-use **GitHub Template Repository** + **Antigravity Plugin** (`python-to-fpga`) implementing **Path 2: SPEC.md Requirements -> Python Golden Reference -> Synthesizable SystemVerilog RTL -> FPGA Bitstream**. Its default workflow is **open-source-first**: run fast WSL2/Linux checks locally, then reserve licensed Vivado for physical implementation and final hardware handoff.
 
 Originally battle-tested while delivering a timing-closed 5G NR O-RAN vDU bitstream on AMD Zynq UltraScale+ (`ZCU102 xczu9eg`, `245.761 MHz`, 10GBASE-R XGMII + 8-lane JESD204C TX), this template extracts the domain-agnostic engineering workflow, Vivado Tcl/XDC recipes, and pitfalls catalog into a clean starter kit with a **runnable 15-tap symmetric FIR canary block (`canary_fir`)**.
 
 > **Human Playbook:** Read [docs/PLAYBOOK.md](docs/PLAYBOOK.md) for the full stage-by-stage workflow, architecture flowchart, and Phase 1 / Phase 2 bring-up methodology.  
+> **Open-Source-First Flow:** Read [docs/OPEN_SOURCE_FIRST.md](docs/OPEN_SOURCE_FIRST.md) for WSL2 prerequisites, fast gates, resource-estimate limits, and the remote Vivado sign-off handoff.
 > **Integration Guide:** Read [INTEGRATION.md](INTEGRATION.md) for deliverable storage rules plus Track A (SoC/SW) & Track B (RTL/IPI) integration steps.  
-> **Lessons Learned Catalog:** Read [lessons_learned.md](.agents/plugins/python-to-fpga/skills/python-to-bitstream/references/lessons_learned.md) to avoid the 13 most expensive Python-to-Vivado traps before writing RTL.
+> **Lessons Learned Catalog:** Read [lessons_learned.md](.agents/plugins/python-to-fpga/skills/python-to-bitstream/references/lessons_learned.md) to avoid the 24 most expensive Python-to-Vivado traps (`L1`–`L24`) before writing RTL.
 
 ---
 
@@ -14,14 +15,25 @@ Originally battle-tested while delivering a timing-closed 5G NR O-RAN vDU bitstr
 
 ### 1. Prerequisites
 - **Python 3.10+** (verified on Python 3.15 — the canary uses Python's standard library only; zero `pip install` needed).
-- **AMD Vivado** (`2024.x–2026.x`, verified with Vivado 2026.1 on `xczu9eg-ffvb1156-2-e`).
+- **WSL2/Linux fast gates:** Verilator, Yosys, GNU Make, and a Python environment with Cocotb. Pin their versions in your project or CI environment; see [Open-Source-First Flow](docs/OPEN_SOURCE_FIRST.md).
+- **AMD Vivado sign-off host** (`2024.x–2026.x`, verified with Vivado 2026.1 on `xczu9eg-ffvb1156-2-e`).
   - Windows batch scripts honor `VIVADO_BIN` (default `C:\AMDDesignTools\2026.1\Vivado\bin`).
   - Linux/macOS shell scripts use `VIVADO_BIN` or `vivado` on `PATH`.
 - **Optional MCP Servers (recommended in Antigravity):** `vivado` and `vivado-doc-search` for live doc lookup and interactive Tcl execution.
 
 ### 2. Run the Canary Block End-to-End
 
-Run these commands from the repository root (zero temporary `.log`/`.jou`/`xsim.dir` clutter is left behind):
+On WSL2/Linux, run the inexpensive local gates first. All logs and simulation build artifacts stay out-of-tree under `~/fpga_wsl_work/python_to_fpga_template` (override via `OPEN_SOURCE_BUILD_DIR`), printing a short summary without masking failed commands:
+
+```bash
+./sim/run_open_source_gates.sh
+```
+
+This performs Python golden/vector checks, warning-fatal Verilator lint across both RTL and the Verilog-2001 IPI wrapper, UltraScale+ Yosys+Slang estimation, a Cocotb/Verilator golden-vector regression with randomized bubbles and backpressure, and static Tcl brace/bracket checks. Yosys utilization is an **estimate**, not Xilinx implementation sign-off.
+
+After those gates pass, submit the same Git commit to the Linux host with the Enterprise Vivado license for OOC synthesis, P&R, and bitstream generation.
+
+The Vivado commands below remain the compatibility and physical-sign-off flow:
 
 ```powershell
 # Stage 1: Verify floating-point vs. bit-exact fixed-point Python model (~0.1 s)
@@ -40,7 +52,7 @@ sim\run_sim_canary.bat            # Linux/macOS: ./sim/run_sim_canary.sh
 C:\AMDDesignTools\2026.1\Vivado\bin\vivado.bat -mode batch -nojournal -nolog -source vivado/run_ooc_synth.tcl
 ```
 
-To run the full Zynq MPSoC Block Design synthesis, P&R, and `.bit` + fixed `.xsa` generation (**Stage 2E-2 -> 2E-3 -> 2F**, builds into `%TEMP%/python_to_fpga_canary` or `$env:FPGA_BUILD_DIR`):
+To run the full Zynq MPSoC Block Design synthesis, P&R, and `.bit` + fixed `.xsa` generation (**Stage 2E-2 -> 2E-3 -> 2F**, builds into `C:\fpga_build\python_to_fpga_canary` on Windows, `/tmp/python_to_fpga_canary` on Linux, or `$env:FPGA_BUILD_DIR`):
 
 ```powershell
 vivado -mode batch -nojournal -nolog -source vivado/build_bitstream.tcl -tclargs synth
@@ -62,7 +74,7 @@ vivado -mode batch -nojournal -nolog -source vivado/build_bitstream.tcl -tclargs
 
 ## Reusing the Bundled Agent Plugin
 
-This template ships an Antigravity Plugin at [`.agents/plugins/python-to-fpga/`](.agents/plugins/python-to-fpga/) containing always-on Stage 0–2F guardrails (`rules/AGENTS.md`), the step-by-step skill (`SKILL.md`), references (`spec_template.md`, `integration_template.md`, `lessons_learned.md`, `vivado_recipes.md`), and a new-block generator (`scaffold_block.py`).
+This template ships an Antigravity Plugin (`v2.1.0`) at [`.agents/plugins/python-to-fpga/`](.agents/plugins/python-to-fpga/) containing always-on Stage 0–2F guardrails (`rules/AGENTS.md`), the step-by-step skill (`SKILL.md`), references (`spec_template.md`, `integration_template.md`, `lessons_learned.md`, `vivado_recipes.md`), and a new-block generator (`scaffold_block.py`).
 
 ### Option A — Antigravity (Automatic Per-Repository)
 Clone or instantiate this template and open it in Antigravity. Workspace plugins under `.agents/plugins/` are discovered automatically—no setup required.
@@ -108,7 +120,7 @@ python-to-fpga-template/
 │       ├── references/
 │       │   ├── spec_template.md        # Stage 0 collaborative SPEC.md template & agreement checklist
 │       │   ├── integration_template.md # Stage 2F Software & RTL integration handoff template
-│       │   ├── lessons_learned.md      # 13 real Stage 1->2F failure modes & preventive checks
+│       │   ├── lessons_learned.md      # 24 real Stage 1->2F failure modes & preventive checks (L1-L24)
 │       │   └── vivado_recipes.md       # Copy-pasteable Tcl, IPI wrapper, XDC, XSDB recipes
 │       └── scripts/scaffold_block.py   # Starter generator for new DSP blocks (post-Stage 0)
 ├── AGENTS.md                           # Repo defaults (part/clock) + pointer to plugin

@@ -1,7 +1,7 @@
 # Hardware & Software Integration Guide (`INTEGRATION.md`)
 
 > **Stage 2F Integration Handoff Template:**  
-> Copy this template to `INTEGRATION.md` at the repository root and complete every section once **Stage 2E-3** (timing closure) and **Stage 2F** (bitstream / `.xsa` export & Phase 1 bring-up) pass. Keep binary outputs (`.bit`, `.xsa`, `.dcp`, `.rpt`, `.zip`) out of Git—store them out-of-tree (`$FPGA_BUILD_DIR` / `%TEMP%`) or attach them to versioned releases outside Git.
+> Copy this template to `INTEGRATION.md` at the repository root and complete every section once **Stage 2E-3** (timing closure) and **Stage 2F** (bitstream / `.xsa` export & Phase 1 bring-up) pass. Keep binary outputs (`.bit`, `.xsa`, `.hwh`, `.dcp`, `.rpt`, `.zip`) out of Git—store them in a persistent out-of-tree `$FPGA_BUILD_DIR` (e.g., `C:\fpga_build\<project>` on Windows — avoid `%TEMP%` due to Storage Sense — or `/tmp/<project>` on Linux) or attach them to versioned releases outside Git.
 
 ---
 
@@ -15,7 +15,7 @@
 | **Target Part / Board** | `<e.g., xczu9eg-ffvb1156-2-e / xilinx.com:zcu102:part0:3.4>` |
 | **Primary PL Clock** | `<e.g., 245.761 MHz (4.069 ns period)>` |
 | **Vivado Version** | `<e.g., 2026.1>` |
-| **Timing & Verification Summary** | `<e.g., Post-route WNS >= 0, TNS = 0, WHS >= 0, THS = 0, WPWS >= 0, 0 DRC; Stage 2C/2D 0 mismatches>` |
+| **Timing & Verification Summary** | `<e.g., Post-route WNS >= 0, TNS = 0, WHS >= 0, THS = 0, WPWS >= 0, TPWS = 0, 0 unsafe CDC, 0 DRC; Stage 2C/2D 0 mismatches>` |
 
 ---
 
@@ -23,8 +23,8 @@
 
 | Storage Tier | Stored Artifacts | Policy / Purpose |
 | :--- | :--- | :--- |
-| **1. Git Repository (Source of Truth)** | `SPEC.md`, `INTEGRATION.md`, `rtl/*.sv`, `python/*_golden.py`, `tb/tb_*.sv`, `test_vectors/*.mem`, `sim/run_*`, `vivado/*.tcl\|*.v\|*.xdc`, `bringup/*`, `sw/<block>_regs.h`, `sw/<block>_regs.py` | Small, diffable, reproducible source of truth. **Never commit** `.bit`, `.xsa`, `.hwh`, `.ltx`, `.dcp`, `.rpt`, or `.zip` release archives. |
-| **2. Out-of-Tree Build Dir (`$FPGA_BUILD_DIR` / `%TEMP%`)** | `<design>.xpr`, `.runs/`, `.cache/`, `checkpoints/post_*.dcp`, `reports/*.rpt`, `<design>.bit`, `<design>.xsa` | Ephemeral local Vivado build outputs configured via `vivado/board_config.tcl`; prevents OneDrive locks and Windows `MAX_PATH` failures. |
+| **1. Git Repository (Source of Truth)** | `SPEC.md`, `INTEGRATION.md`, `rtl/*.sv`, `python/*_golden.py`, `sim/cocotb/*`, `tb/tb_*.sv`, `test_vectors/*.mem`, `sim/run_*`, `vivado/*.tcl\|*.v\|*.xdc`, `bringup/*`, `sw/<block>_regs.h`, `sw/<block>_regs.py` | Small, diffable, reproducible source of truth. **Never commit** `.bit`, `.xsa`, `.hwh`, `.ltx`, `.dcp`, `.rpt`, or `.zip` release archives. |
+| **2. Persistent Out-of-Tree Build Dir (`$FPGA_BUILD_DIR`)** | `<design>.xpr`, `.runs/`, `.cache/`, `checkpoints/post_synth.dcp`, `checkpoints/placed.dcp`, `checkpoints/post_route.dcp`, `reports/*.rpt`, `<design>.bit`, `<design>.xsa` | Local Vivado build outputs configured via `vivado/board_config.tcl` (e.g., `C:\fpga_build\<project>` on Windows — avoid `%TEMP%` because Storage Sense can delete checkpoints — or `/tmp/<project>` on Linux); prevents OneDrive locks and Windows `MAX_PATH` failures. |
 | **3. External Release Storage (GitHub Releases / Artifactory / Shared Drive)** | Immutable versioned bundle attached outside Git containing `.bit`, `.xsa` (`-fixed -include_bit`), optional `.hwh`/`.ltx`, timing/util/DRC reports, `sw/` headers, `SPEC.md`, and `INTEGRATION.md` | Tagged against the exact Git commit/release so downstream teams download a verified silicon snapshot. |
 
 ---
@@ -42,7 +42,7 @@
    rst -system -> source psu_init.tcl -> psu_init -> fpga -no-revision-check -f <design>.bit -> psu_post_config -> psu_ps_pl_isolation_removal -> psu_ps_pl_reset_config
    ```
    Use `bringup/jtag_bringup.tcl` directly (`xsdb bringup/jtag_bringup.tcl <path_to_xsa> <base_addr>`).
-2. On booted Linux / PYNQ / FSBL platforms where PS initialization already completed, load the bitstream/overlay and verify `clk_wiz` lock before accessing PL AXI addresses.
+2. On booted Linux / PYNQ / FSBL platforms where PS initialization already completed, validate the `.hwh` XML memory map and IRQ wiring **before** downloading the overlay, write `fsync()`'d `startup.jsonl` boundary events around MMIO operations, and verify `clk_wiz` lock before accessing PL AXI addresses.
 
 ### 2.3 Base Address & AXI4-Lite Register Quick-Reference
 - **Default Base Address:** `<0xA0000000>` (`<256 B>` address window, `<8-bit>` byte offset).
@@ -69,12 +69,12 @@
 ### 3.1 Required Source Files
 - **Synthesizable RTL:** `rtl/*.sv` (include `rtl/axis_skid.sv` and core/reg submodules).
 - **Vivado IPI Boundary:** `vivado/<block>_bd_wrapper.v` (pure Verilog-2001 wrapper with `X_INTERFACE_INFO` / `X_INTERFACE_PARAMETER` attributes for `create_bd_cell -type module`).
-- **Constraints Reference:** `vivado/constraints.xdc` (physical/IO/false-path) and `vivado/impl_cdc.xdc` (tagged `USED_IN {implementation}`).
+- **Constraints Reference:** `vivado/constraints.xdc` (physical/IO/clock) and `vivado/impl_cdc.xdc` / `*_cdc_constraints.tcl` (tagged `USED_IN {implementation}` and `PROCESSING_ORDER LATE`).
 
 ### 3.2 Clock, Reset & CDC Contract
 - **Clocking:** Single synchronous PL clock `clk` targeting `<245.761 MHz>` (`<4.069 ns>` period).
 - **Reset Warning (`rst_n`):** `rst_n` is **synchronous active-low** and resets **only** AXI4-Lite registers, pipeline valid/control flip-flops, and `axis_skid`. Shift/delay chains and DSP datapath registers are intentionally **reset-free** (`SRL`/`DSP48E2` packing)—asserting `rst_n` does **not** zero out sample delay history; flush `<N>` zero samples if a clean boundary is required between modes.
-- **CDC Constraints:** Keep inter-clock `set_clock_groups -asynchronous` and high-fanout reset `MAX_FANOUT_MODE CLOCK_REGION` / `FORCE_MAX_FANOUT` directives in a `USED_IN {implementation}` XDC (`vivado/impl_cdc.xdc`), never in OOC synthesis constraints.
+- **CDC & Reset Fanout Constraints:** Avoid blanket `set_clock_groups -asynchronous` among active fabric domains. Use `XPM_CDC`/`XPM_FIFO` or scoped `set_max_delay -datapath_only` + `set_bus_skew` constraints tagged `USED_IN {implementation}` and `PROCESSING_ORDER LATE`. Do **not** force `MAX_FANOUT_MODE CLOCK_REGION` / `FORCE_MAX_FANOUT` on cross-SLR BD reset nets—apply fanout bounds only to local SLR-scoped reset registers.
 
 ### 3.3 AXI4-Stream Throughput, Latency & Framing Contract
 - **Throughput (`II`):** `<II = 1 sample/clock cycle>` when `m_axis_tready = 1`.
@@ -92,9 +92,9 @@ Check post-synthesis / post-route utilization in the parent design to confirm Vi
 | **Latches / DRC** | `0 latches`, `0 DRC errors` | Must pass `synth_design -lint` cleanly |
 
 ### 3.5 Parent-Design Verification Checklist
-- [ ] Run Stage 2B lint (`xvlog -sv` + `synth_design -lint`) with the parent wrapper wired.
+- [ ] Run Stage 2B lint (`verilator --lint-only -Wall --sv --timing` + milestone `xvlog -sv` / `synth_design -lint`) with the parent wrapper wired.
 - [ ] Run a Stage 2D smoke simulation driving parent traffic through the block with `tvalid` bubbles and `tready` stalls; verify `0` mismatches and clean `tlast` framing.
-- [ ] Confirm `report_utilization` matches Section 3.4 (`SRL`/`DSP48E2` inference intact) and `report_timing_summary` meets `WNS >= 0 ns`, `TNS = 0 ns`, `WHS >= 0 ns`, `THS = 0 ns`, `WPWS >= 0 ns`.
+- [ ] Confirm `report_utilization` matches Section 3.4 (`SRL`/`DSP48E2` inference intact) and `report_timing_summary` + `report_clock_interaction` + `check_timing` meet `WNS >= 0`, `TNS = 0`, `WHS >= 0`, `THS = 0`, `WPWS >= 0`, `TPWS = 0`, `0` unsafe CDC pairs, and `0` unconstrained endpoints.
 
 ---
 
@@ -106,4 +106,5 @@ Check post-synthesis / post-route utilization in the parent design to confirm Vi
 | Writing `COEFF` / 16-bit registers appears ignored | Partial byte strobe (`wstrb`) masked out write | Always perform aligned 32-bit writes (`wstrb = 4'hF`) |
 | First `N-1` samples after runtime profile switch show transient mismatch | Reset-free SRL delay line still holds previous run's tail | Flush `<TAPS - 1>` zero samples (or assert valid-gating flush) after updating coefficients |
 | `create_bd_cell -type module` fails on SV ports | Vivado IPI cannot parse SV packages or unpacked/2D ports on module references | Instantiate the pure Verilog-2001 `*_bd_wrapper.v` |
-| Synthesis emits missing-clock critical warnings or OOC build fails on async CDC XDC | `set_clock_groups` referencing BD pins ran during OOC synthesis | Tag `impl_cdc.xdc` with `set_property USED_IN {implementation}` |
+| Synthesis emits missing-clock critical warnings or OOC build fails on CDC constraints | CDC Tcl/XDC referencing BD pins ran during OOC synthesis or out of order | Tag CDC files with `USED_IN {implementation}` and `PROCESSING_ORDER LATE`, using scoped `set_max_delay -datapath_only` + `set_bus_skew` rather than blanket `set_clock_groups -asynchronous` |
+| Cross-SLR reset path degrades setup timing (`WNS < 0`) | `FORCE_MAX_FANOUT` / `MAX_FANOUT_MODE CLOCK_REGION` placed replicas in a remote SLR | Remove forced fanout attributes from top-level BD reset nets; bound fanout only on local SLR-scoped reset registers |

@@ -31,11 +31,15 @@ module axis_skid #(
   logic                  skid_last_q;
 
   logic                  s_ready_q;
+  logic                  in_xfer;
+  logic                  out_xfer;
 
   assign s_axis_tready = s_ready_q;
   assign m_axis_tvalid = m_valid_q;
   assign m_axis_tdata  = m_data_q;
   assign m_axis_tlast  = m_last_q;
+  assign in_xfer       = s_axis_tvalid && s_ready_q;
+  assign out_xfer      = m_valid_q && m_axis_tready;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -47,9 +51,6 @@ module axis_skid #(
       skid_last_q  <= 1'b0;
       s_ready_q    <= 1'b1;
     end else begin
-      automatic logic in_xfer  = s_axis_tvalid && s_ready_q;
-      automatic logic out_xfer = m_valid_q && m_axis_tready;
-
       if (!m_valid_q) begin
         // Buffer empty
         if (in_xfer) begin

@@ -42,8 +42,8 @@
 
 ### 1.2 In-Scope Deliverables
 - **Stage 1:** Floating-point + bit-exact fixed-point Python reference (`python/<block>_golden.py`) and `$readmemh` vector generator (`python/generate_<block>_vectors.py`).
-- **Stage 2A–2D:** Synthesizable SystemVerilog RTL (`rtl/*.sv`), Verilog-2001 IPI wrapper (`vivado/*_bd_wrapper.v`), lint scripts, and self-checking XSim testbench (`tb/tb_<block>.sv`).
-- **Stage 2E–2F:** OOC synthesis budget, Block Design / XDC integration, P&R timing closure, bitstream + fixed `.xsa`, and hardware bring-up scripts (`bringup/`).
+- **Stage 2A–2D (Part A — WSL2 Open-Source Frontend):** Synthesizable dual-compatible SystemVerilog RTL (`rtl/*.sv`), Verilog-2001 IPI wrapper (`vivado/*_bd_wrapper.v`), Verilator static lint (+ optional Yosys+Slang estimate), `cocotb` + Verilator `pytest` tests (`sim/cocotb/`), and self-checking SV/XSim fallback testbenches (`tb/tb_<block>.sv`).
+- **Stage 2E–2F (Part B — Vivado Back-End):** OOC synthesis budget, Block Design / scoped CDC Tcl & XDC integration, checkpointed P&R timing closure (`--strict` report sign-off), bitstream + fixed `.xsa`, hardware bring-up scripts (`bringup/`), `sw/` register headers, and `INTEGRATION.md`.
 
 ### 1.3 Explicit Non-Goals (Out of Scope)
 - `<List features, protocols, modes, or optimizations explicitly excluded from this milestone.>`
@@ -57,11 +57,11 @@
 | **Target FPGA Part (`FPGA_PART`)** | `<e.g., xczu9eg-ffvb1156-2-e>` | Override in `vivado/board_config.tcl` or env |
 | **Board Part (`FPGA_BOARD_PART`)** | `<e.g., xilinx.com:zcu102:part0:3.4>` | `""` if bare part without board repo |
 | **Primary PL Clock (`FPGA_CLK_MHZ`)** | `<e.g., 245.761 MHz (4.069 ns)>` | Derived from `clk_wiz` / dynamic `ps8/pl_clk0` |
-| **Additional Clocks & CDC Boundaries** | `<e.g., PS pl_clk0 (~99.99 MHz) <-> PL core>` | Async crossings isolated in `vivado/impl_cdc.xdc` (`USED_IN implementation`) |
+| **Additional Clocks & CDC Boundaries** | `<e.g., PS pl_clk0 (~99.99 MHz) <-> PL core>` | Scoped CDC (`USED_IN implementation`, `PROCESSING_ORDER LATE`, **no blanket `set_clock_groups -asynchronous`** among active fabric domains) |
 | **Reset Policy** | `<Sync active-low rst_n on control/valid & AXI-Lite; reset-free datapath & SRLs>` | Enables `SRL16E`/`SRLC32E` and `DSP48E2` `AREG`/`MREG`/`PREG` packing |
 | **Throughput (`II`) & Sample Rate** | `<e.g., II = 1 sample/cycle @ 245.761 MSPS>` | Specify TDM folding factor (`II = N`) if multi-channel |
 | **Latency Budget** | `<e.g., <= 5 clock cycles core + output skid>` | Measured valid-in to valid-out under `m_axis_tready = 1` |
-| **Resource Budget (LUT / FF / DSP48E2 / BRAM)** | `<e.g., <= 500 LUTs, <= 10 DSP48E2, 0 BRAM>` | Checked early in Stage 2E-1 OOC synthesis |
+| **Resource Budget (LUT / FF / DSP48E2 / BRAM)** | `<e.g., <= 500 LUTs, <= 10 DSP48E2, 0 BRAM>` | Estimated early via Yosys+Slang (`2B`), confirmed in Vivado OOC (`2E-1`) |
 
 ---
 
@@ -137,11 +137,11 @@
 | Stage | Verification Scope | Mandatory Pass Criteria |
 | :--- | :--- | :--- |
 | **Stage 1 (Python)** | `python/<block>_golden.py` + `generate_<block>_vectors.py` | Float vs. fixed metrics meet Section 4.3; `.mem` vectors generated; **explicit user sign-off before Stage 2A** |
-| **Stage 2B (Lint)** | `xvlog -sv` + Vivado `synth_design -lint` (RTL + `*_bd_wrapper.v`) | Exit code `0`, `0` inferred latches, `0` multi-driven nets, `0` width mismatches |
-| **Stage 2C (Unit XSim)** | `tb/tb_<block>.sv` against `.mem` vectors | `0` bit mismatches across `VERSION`/reset checks, random `tvalid` bubbles + `tready` backpressure, runtime AXI4-Lite reconfig, and bypass mode |
-| **Stage 2D (Top XSim)** | Full-chain integration smoke & soak | `100%` of 2B/2C passed; `0` end-to-end mismatches (`tlast` & sample exact) |
-| **Stage 2E (Synth & P&R)** | OOC budget (`2E-1`) + BD synth (`2E-2`) + P&R (`2E-3`) | Expected `DSP48E2`/`SRL`/`BRAM` inference; post-route `WNS >= 0 ns`, `TNS = 0 ns`, `WHS >= 0 ns`, `THS = 0 ns`, `WPWS >= 0 ns`, `0` DRC/routing errors |
-| **Stage 2F (Bring-Up)** | Bitstream + fixed `.xsa` + XSDB `jtag_bringup.tcl` | **Phase 1:** `psu_init` + isolation removal + `VERSION` readback + register/DMA loopback pass; **Phase 2:** external I/O / RF / PHY bench criteria met |
+| **Stage 2B (Lint + Est.)** | `verilator --lint-only -Wall --sv --timing` (RTL + `*_bd_wrapper.v`); optional Yosys+Slang; milestone Vivado `synth_design -lint` | Exit code `0`, `0` inferred latches, `0` multi-driven nets, `0` undriven signals, `0` width mismatches |
+| **Stage 2C (Unit Co-Sim)** | WSL2 `Verilator` + `cocotb` + `pytest` (and/or `tb/tb_<block>.sv` vs. `.mem`); retained XSim fallback | `0` bit mismatches across `VERSION`/reset checks, random `tvalid` bubbles + `tready` backpressure, runtime AXI4-Lite reconfig, and bypass mode |
+| **Stage 2D (Top & Hygiene)** | Full-chain SV + dual-clock BD-wrapper `cocotb` E2E; `scripts/check_repo.py`; Tcl brace check | `100%` of 2B/2C passed; `0` end-to-end mismatches (`tlast` & sample exact); hygiene & Tcl static checks clean |
+| **Stage 2E (Synth & P&R)** | OOC budget (`2E-1`) + BD synth (`2E-2`) + checkpointed P&R (`2E-3`) + `parse_vivado_reports.py --strict` | Expected `DSP48E2`/`SRL`/`BRAM` inference; post-route `WNS >= 0`, `TNS = 0`, `WHS >= 0`, `THS = 0`, `WPWS >= 0`, `TPWS = 0` (fail-closed from `report_timing_summary`), `0` unsafe `report_clock_interaction` pairs, `0` `check_timing` unconstrained endpoints, `100%` routed nets, `0` DRC errors |
+| **Stage 2F (Bring-Up)** | Bitstream + fixed `.xsa` + `.hwh` contract gate + `startup.jsonl` + XSDB `jtag_bringup.tcl` | **Phase 1:** `psu_init` + isolation removal + `VERSION` readback + register/DMA loopback pass; **Phase 2:** external I/O / RF / PHY bench criteria met |
 
 ---
 

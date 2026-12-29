@@ -1,0 +1,23 @@
+# Open-source Stage 2C regression for the bundled canary FIR.
+# Run from the repository root:
+#   make -C sim -f Makefile.cocotb SIM=verilator
+
+SIM ?= verilator
+TOPLEVEL_LANG ?= verilog
+TOPLEVEL := canary_fir_top
+COCOTB_TOPLEVEL := $(TOPLEVEL)
+COCOTB_TEST_MODULES := test_canary_fir
+
+REPO_DIR := $(abspath $(CURDIR)/..)
+VERILOG_SOURCES := \
+	$(REPO_DIR)/rtl/axis_skid.sv \
+	$(REPO_DIR)/rtl/canary_fir_regs.sv \
+	$(REPO_DIR)/rtl/canary_fir_core.sv \
+	$(REPO_DIR)/rtl/canary_fir_top.sv
+
+# Cocotb drives timed clocks; keep this separate from the warning-fatal lint gate.
+COMPILE_ARGS += --timing -Wno-fatal
+PYTHONPATH := $(CURDIR)/cocotb:$(PYTHONPATH)
+SIM_BUILD ?= $(CURDIR)/.build/cocotb
+
+include $(shell cocotb-config --makefiles)/Makefile.sim

@@ -22,8 +22,10 @@ This repository implements **Path 2 (SPEC.md Requirements -> Python Golden Refer
 - `docs/` — Engineering playbook ([docs/PLAYBOOK.md](docs/PLAYBOOK.md))
 
 ## Agent Workflow & Guardrails
-The full **Stage 0 through Stage 2F** workflow rules, fast-loop vs. slow-gate discipline, repository hygiene rules, and lessons learned live in the bundled Antigravity plugin:
+The full **Stage 0 through Stage 2F** workflow rules, two-part WSL2/Vivado split, fast-loop vs. slow-gate discipline, repository hygiene rules, and lessons learned (`L1`–`L24`) live in the bundled Antigravity plugin (`v2.1.0`):
 - **Always-on rules:** [.agents/plugins/python-to-fpga/rules/AGENTS.md](.agents/plugins/python-to-fpga/rules/AGENTS.md)
 - **Step-by-step runbook:** [.agents/plugins/python-to-fpga/skills/python-to-bitstream/SKILL.md](.agents/plugins/python-to-fpga/skills/python-to-bitstream/SKILL.md)
+
+The default fast loop is WSL2/Linux **open-source-first** (out-of-tree under `~/fpga_wsl_work/python_to_fpga_template`): Verilator lint (RTL + Verilog-2001 IPI wrapper), Cocotb/Verilator co-simulation, optional Yosys+Slang resource estimation, and static Tcl brace/bracket checks precede Vivado OOC synthesis and physical sign-off (scoped CDC with **no blanket `set_clock_groups -asynchronous`**, `PROCESSING_ORDER LATE`, and persistent Windows build dir `C:\fpga_build\python_to_fpga_canary` rather than `%TEMP%`). See [docs/OPEN_SOURCE_FIRST.md](docs/OPEN_SOURCE_FIRST.md) for required toolchain, parser compatibility, and server handoff rules.
 
 Every new block or design change starts in **Stage 0**: co-author `SPEC.md` (from `.agents/plugins/python-to-fpga/skills/python-to-bitstream/references/spec_template.md`) and wait for explicit agreement on all items before entering Stage 1. Antigravity discovers `.agents/plugins/python-to-fpga/` automatically. If you are using another AI coding tool, read the two files linked above before designing or modifying any DSP/RTL block.

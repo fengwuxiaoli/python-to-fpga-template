@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scaffold a new DSP block across Stage 1 (Python) -> Stage 2A (SV) -> Stage 2C (XSim).
+"""Scaffold a new DSP block across Stage 1 (Python) -> Stage 2A (SV) -> Stage 2C (WSL2 cocotb/Verilator + XSim fallback).
 
 Run only after Stage 0 (`SPEC.md`) is agreed and approved.
 
@@ -7,6 +7,7 @@ Creates:
   python/<block>_golden.py
   python/generate_<block>_vectors.py
   rtl/<block>.sv
+  sim/cocotb/test_<block>_cocotb.py
   tb/tb_<block>.sv
   sim/run_sim_<block>.bat
   sim/run_sim_<block>.sh
@@ -102,6 +103,7 @@ RTL_TEMPLATE = '''// ===========================================================
 //   - Keep data pipelines/SRL chains reset-free (`= '{{default: '0}}`).
 //   - Put `rst_n` only on valid/control registers and AXI4-Lite registers.
 //   - Provide read-only VERSION register at offset 0x00 for Phase 1 JTAG checks.
+//   - Keep Verilator >= 5.020 and AMD Vivado synthesis 100% dual-compatible.
 // ==============================================================================
 `timescale 1ns / 1ps
 
@@ -144,17 +146,19 @@ module {block} #(
 );
 
   // AXI4-Lite single-beat write/read FSM
-  logic       aw_seen, w_seen;
-  logic [7:0] aw_addr_q;
+  logic        aw_seen, w_seen;
+  logic [7:0]  aw_addr_q;
   logic [31:0] w_data_q;
-  logic [3:0] w_strb_q;
-  logic       ctrl_bypass_q;
+  logic [3:0]  w_strb_q;
+  logic [31:0] ctrl_reg_q;
+  logic        ctrl_bypass_w;
 
   assign s_axil_awready = !aw_seen && !s_axil_bvalid;
   assign s_axil_wready  = !w_seen  && !s_axil_bvalid;
   assign s_axil_bresp   = 2'b00;
   assign s_axil_arready = !s_axil_rvalid;
   assign s_axil_rresp   = 2'b00;
+  assign ctrl_bypass_w  = ctrl_reg_q[0];
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -166,7 +170,7 @@ module {block} #(
       s_axil_bvalid <= 1'b0;
       s_axil_rvalid <= 1'b0;
       s_axil_rdata  <= 32'd0;
-      ctrl_bypass_q <= 1'b0;
+      ctrl_reg_q    <= 32'd0;
     end else begin
       if (s_axil_awvalid && s_axil_awready) begin
         aw_seen   <= 1'b1;
@@ -182,8 +186,11 @@ module {block} #(
         automatic logic [7:0]  wr_addr = aw_seen ? aw_addr_q : s_axil_awaddr;
         automatic logic [31:0] wr_data = w_seen  ? w_data_q  : s_axil_wdata;
         automatic logic [3:0]  wr_strb = w_seen  ? w_strb_q  : s_axil_wstrb;
-        if (wr_addr == 8'h04 && wr_strb[0]) begin
-          ctrl_bypass_q <= wr_data[0];
+        if (wr_addr == 8'h04) begin
+          if (wr_strb[0]) ctrl_reg_q[7:0]   <= wr_data[7:0];
+          if (wr_strb[1]) ctrl_reg_q[15:8]  <= wr_data[15:8];
+          if (wr_strb[2]) ctrl_reg_q[23:16] <= wr_data[23:16];
+          if (wr_strb[3]) ctrl_reg_q[31:24] <= wr_data[31:24];
         end
         aw_seen       <= 1'b0;
         w_seen        <= 1'b0;
@@ -196,7 +203,7 @@ module {block} #(
         s_axil_rvalid <= 1'b1;
         case (s_axil_araddr)
           8'h00:   s_axil_rdata <= VERSION_ID;
-          8'h04:   s_axil_rdata <= {{31'd0, ctrl_bypass_q}};
+          8'h04:   s_axil_rdata <= ctrl_reg_q;
           default: s_axil_rdata <= 32'd0;
         endcase
       end else if (s_axil_rvalid && s_axil_rready) begin
@@ -207,10 +214,12 @@ module {block} #(
 
   // Sample pipeline (valid/last reset by rst_n; data register reset-free)
   logic pipe_en;
+  logic signed [15:0] proc_data_w;
   logic signed [15:0] data_q = 16'sd0;
 
   assign pipe_en       = !m_axis_tvalid || m_axis_tready;
   assign s_axis_tready = pipe_en;
+  assign proc_data_w   = s_axis_tdata; // Replace with approved fixed-point arithmetic
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -224,7 +233,7 @@ module {block} #(
 
   always_ff @(posedge clk) begin
     if (pipe_en && s_axis_tvalid) begin
-      data_q <= s_axis_tdata;
+      data_q <= ctrl_bypass_w ? s_axis_tdata : proc_data_w;
     end
   end
 
@@ -234,13 +243,215 @@ endmodule
 '''
 
 
+COCOTB_TEMPLATE = '''"""Stage 2C WSL2 cocotb + Verilator unit co-simulation for `{block}`."""
+
+from __future__ import annotations
+
+import math
+import os
+import random
+import sys
+from pathlib import Path
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.runner import get_runner
+from cocotb.triggers import RisingEdge
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+THIS_DIR = Path(__file__).resolve().parent
+PY_DIR = REPO_ROOT / "python"
+if str(PY_DIR) not in sys.path:
+    sys.path.insert(0, str(PY_DIR))
+
+from {block}_golden import model_fixed  # noqa: E402
+
+WORK_BASE = Path(
+    os.environ.get("COCOTB_WORK_DIR", Path.home() / "fpga_wsl_work" / "sim_cocotb")
+)
+
+
+def _to_s16(val: int) -> int:
+    val &= 0xFFFF
+    return val - 0x10000 if (val & 0x8000) else val
+
+
+async def axil_write(dut, addr: int, data: int) -> None:
+    dut.s_axil_awaddr.value = addr
+    dut.s_axil_awvalid.value = 1
+    dut.s_axil_wdata.value = data & 0xFFFFFFFF
+    dut.s_axil_wstrb.value = 0xF
+    dut.s_axil_wvalid.value = 1
+    dut.s_axil_bready.value = 1
+    while True:
+        await RisingEdge(dut.clk)
+        if int(dut.s_axil_awready.value) and int(dut.s_axil_wready.value):
+            break
+    dut.s_axil_awvalid.value = 0
+    dut.s_axil_wvalid.value = 0
+    while True:
+        await RisingEdge(dut.clk)
+        if int(dut.s_axil_bvalid.value):
+            assert int(dut.s_axil_bresp.value) == 0
+            break
+    dut.s_axil_bready.value = 0
+
+
+async def axil_read(dut, addr: int) -> int:
+    dut.s_axil_araddr.value = addr
+    dut.s_axil_arvalid.value = 1
+    dut.s_axil_rready.value = 1
+    while True:
+        await RisingEdge(dut.clk)
+        if int(dut.s_axil_arready.value):
+            break
+    dut.s_axil_arvalid.value = 0
+    while True:
+        await RisingEdge(dut.clk)
+        if int(dut.s_axil_rvalid.value):
+            assert int(dut.s_axil_rresp.value) == 0
+            val = int(dut.s_axil_rdata.value)
+            break
+    dut.s_axil_rready.value = 0
+    return val
+
+
+async def stream_and_check(
+    dut, stim: list[int], expected: list[int], label: str, seed: int = 42
+) -> None:
+    rng = random.Random(seed)
+    tx_idx = 0
+    rx_idx = 0
+    n = len(stim)
+    tvalid = 0
+    tdata = 0
+    tlast = 0
+
+    for _ in range(n * 8 + 64):
+        if tvalid == 0 and tx_idx < n and (rng.randint(0, 3) != 0):
+            tvalid = 1
+            tdata = stim[tx_idx] & 0xFFFF
+            tlast = 1 if tx_idx == (n - 1) else 0
+
+        dut.s_axis_tvalid.value = tvalid
+        dut.s_axis_tdata.value = tdata
+        dut.s_axis_tlast.value = tlast
+        mready = 1 if (rng.randint(0, 3) != 0) else 0
+        dut.m_axis_tready.value = mready
+
+        await RisingEdge(dut.clk)
+
+        if tvalid and int(dut.s_axis_tready.value):
+            tx_idx += 1
+            tvalid = 0
+            tlast = 0
+
+        if int(dut.m_axis_tvalid.value) and mready:
+            got = _to_s16(int(dut.m_axis_tdata.value))
+            exp = expected[rx_idx]
+            assert got == exp, f"[{{label}}] sample {{rx_idx}}: got {{got}} exp {{exp}}"
+            assert int(dut.m_axis_tlast.value) == (1 if rx_idx == (n - 1) else 0), (
+                f"[{{label}}] tlast mismatch at {{rx_idx}}"
+            )
+            rx_idx += 1
+            if rx_idx == n:
+                break
+    else:
+        raise TimeoutError(f"[{{label}}] Timed out: tx={{tx_idx}}/{{n}}, rx={{rx_idx}}/{{n}}")
+
+    dut.s_axis_tvalid.value = 0
+    dut.s_axis_tlast.value = 0
+    dut.m_axis_tready.value = 1
+    await RisingEdge(dut.clk)
+
+
+@cocotb.test()
+async def {block}_unit_cocotb(dut) -> None:
+    """Verify AXI4-Lite VERSION/CTRL, randomized bubbles/backpressure, and bypass."""
+    cocotb.start_soon(Clock(dut.clk, 4068, units="ps").start())  # ~245.82 MHz (even ps for 1ps precision)
+
+    dut.rst_n.value = 0
+    dut.s_axil_awaddr.value = 0
+    dut.s_axil_awvalid.value = 0
+    dut.s_axil_wdata.value = 0
+    dut.s_axil_wstrb.value = 0
+    dut.s_axil_wvalid.value = 0
+    dut.s_axil_bready.value = 0
+    dut.s_axil_araddr.value = 0
+    dut.s_axil_arvalid.value = 0
+    dut.s_axil_rready.value = 0
+    dut.s_axis_tdata.value = 0
+    dut.s_axis_tvalid.value = 0
+    dut.s_axis_tlast.value = 0
+    dut.m_axis_tready.value = 1
+
+    for _ in range(8):
+        await RisingEdge(dut.clk)
+    dut.rst_n.value = 1
+    for _ in range(4):
+        await RisingEdge(dut.clk)
+
+    ver = await axil_read(dut, 0x00)
+    assert ver == 0x{magic_hex}, f"VERSION mismatch: got 0x{{ver:08X}}"
+
+    n = 128
+    stim = [int(round(16384.0 * math.sin(2.0 * math.pi * 5.0 * i / n))) for i in range(n)]
+    exp = model_fixed(stim)
+    await stream_and_check(dut, stim, exp, label="normal_bubbles", seed=101)
+
+    await axil_write(dut, 0x04, 0x0000_0001)
+    assert await axil_read(dut, 0x04) == 0x0000_0001
+    await stream_and_check(dut, stim[:32], stim[:32], label="bypass_mode", seed=202)
+    dut._log.info("[{block}] cocotb unit test PASS (0 ERRORS)")
+
+
+def test_{block}_cocotb() -> None:
+    """Pytest entry point building and running `{block}` out-of-tree in WSL2."""
+    work_dir = WORK_BASE / "{block}"
+    build_dir = work_dir / "sim_build"
+    run_dir = work_dir / "run_dir"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    waves = bool(int(os.environ.get("WAVES", "0")))
+
+    runner = get_runner("verilator")
+    runner.build(
+        sources=[str(REPO_ROOT / "rtl" / "{block}.sv")],
+        hdl_toplevel="{block}",
+        build_dir=str(build_dir),
+        always=False,
+        waves=waves,
+        build_args=[
+            "--sv",
+            "-Wall",
+            "-Werror-LATCH",
+            "-Werror-MULTIDRIVEN",
+            "-Werror-UNDRIVEN",
+            "-Werror-IMPLICIT",
+            "-Werror-PINMISSING",
+        ],
+    )
+    runner.test(
+        hdl_toplevel="{block}",
+        test_module="test_{block}_cocotb",
+        build_dir=str(build_dir),
+        test_dir=str(run_dir),
+        waves=waves,
+        extra_env={{
+            "PYTHONPATH": f"{{THIS_DIR}}{{os.pathsep}}{{PY_DIR}}",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }},
+    )
+'''
+
+
 TB_TEMPLATE = '''`timescale 1ns / 1ps
 
 module tb_{block};
   localparam int N = 128;
 
   logic clk = 1'b0;
-  always #2.0345 clk = ~clk; // ~245.76 MHz
+  initial forever #2.0345 clk = ~clk; // ~245.76 MHz
 
   logic        rst_n;
   logic [7:0]  awaddr, araddr;
@@ -288,22 +499,50 @@ module tb_{block};
   logic [15:0] exp_mem  [0:N-1];
   int errs = 0;
 
+  task automatic axil_write(input logic [7:0] addr, input logic [31:0] val);
+    @(negedge clk);
+    awaddr  = addr;
+    awvalid = 1'b1;
+    wdata   = val;
+    wstrb   = 4'hF;
+    wvalid  = 1'b1;
+    bready  = 1'b1;
+    do @(posedge clk); while (!(awready && wready));
+    @(negedge clk);
+    awvalid = 1'b0;
+    wvalid  = 1'b0;
+    do @(posedge clk); while (!bvalid);
+    if (bresp !== 2'b00) begin
+      $display("ERROR: AXIL BRESP=%b", bresp);
+      errs++;
+    end
+    @(negedge clk);
+    bready = 1'b0;
+  endtask
+
   task automatic axil_read(input logic [7:0] addr, output logic [31:0] val);
-    @(posedge clk);
-    araddr  <= addr;
-    arvalid <= 1'b1;
-    rready  <= 1'b1;
+    @(negedge clk);
+    araddr  = addr;
+    arvalid = 1'b1;
+    rready  = 1'b1;
     do @(posedge clk); while (!arready);
-    arvalid <= 1'b0;
+    @(negedge clk);
+    arvalid = 1'b0;
     do @(posedge clk); while (!rvalid);
     val = rdata;
-    rready <= 1'b0;
+    if (rresp !== 2'b00) begin
+      $display("ERROR: AXIL RRESP=%b", rresp);
+      errs++;
+    end
+    @(negedge clk);
+    rready = 1'b0;
   endtask
 
   initial begin
     string vec_dir;
-    logic [31:0] ver;
+    logic [31:0] ver, ctrl_rd;
     int tx_idx, rx_idx;
+    logic beat_consumed;
 
     if (!$value$plusargs("VEC_DIR=%s", vec_dir)) vec_dir = "test_vectors";
     $readmemh({{vec_dir, "/{block}_stim.mem"}}, stim_mem);
@@ -314,6 +553,7 @@ module tb_{block};
     araddr   = '0; arvalid = 1'b0; rready = 1'b0;
     s_tdata  = '0; s_tvalid = 1'b0; s_tlast = 1'b0; m_tready = 1'b0;
     repeat (8) @(posedge clk);
+    @(negedge clk);
     rst_n = 1'b1;
     repeat (4) @(posedge clk);
 
@@ -325,25 +565,48 @@ module tb_{block};
 
     tx_idx = 0;
     rx_idx = 0;
+    beat_consumed = 1'b0;
     while (rx_idx < N) begin
+      @(negedge clk);
+      if (beat_consumed) begin
+        s_tvalid = 1'b0;
+        s_tlast  = 1'b0;
+      end
+      m_tready = ($urandom_range(0, 3) != 0);
+      if (!s_tvalid && tx_idx < N && ($urandom_range(0, 3) != 0)) begin
+        s_tvalid = 1'b1;
+        s_tdata  = signed'(stim_mem[tx_idx]);
+        s_tlast  = (tx_idx == N - 1);
+      end
+
       @(posedge clk);
-      m_tready <= ($urandom_range(0, 3) != 0);
-      if (s_tvalid && s_tready) tx_idx++;
-      if (tx_idx < N && (!s_tvalid || s_tready)) begin
-        s_tvalid <= ($urandom_range(0, 3) != 0);
-        s_tdata  <= signed'(stim_mem[tx_idx]);
-        s_tlast  <= (tx_idx == N - 1);
-      end else if (s_tvalid && s_tready) begin
-        s_tvalid <= 1'b0;
-        s_tlast  <= 1'b0;
+      beat_consumed = (s_tvalid && s_tready);
+      if (beat_consumed) begin
+        tx_idx++;
       end
       if (m_tvalid && m_tready) begin
         if (m_tdata !== signed'(exp_mem[rx_idx])) begin
           $display("ERROR sample %0d: got %0d exp %0d", rx_idx, m_tdata, signed'(exp_mem[rx_idx]));
           errs++;
         end
+        if (m_tlast !== (rx_idx == N - 1)) begin
+          $display("ERROR tlast %0d: got %0b", rx_idx, m_tlast);
+          errs++;
+        end
         rx_idx++;
       end
+    end
+
+    @(negedge clk);
+    s_tvalid = 1'b0;
+    s_tlast  = 1'b0;
+    m_tready = 1'b0;
+
+    axil_write(8'h04, 32'h0000_0001);
+    axil_read(8'h04, ctrl_rd);
+    if (ctrl_rd !== 32'h0000_0001) begin
+      $display("ERROR: CTRL=0x%08X expected 0x00000001", ctrl_rd);
+      errs++;
     end
 
     if (errs == 0) begin
@@ -358,6 +621,7 @@ endmodule
 
 
 BAT_TEMPLATE = '''@echo off
+REM Optional Vivado XSim fallback runner (for workstations/servers with Vivado; do not run on low-RAM laptops)
 setlocal
 pushd "%~dp0"
 if "%VIVADO_BIN%"=="" set "VIVADO_BIN=C:\\AMDDesignTools\\2026.1\\Vivado\\bin"
@@ -387,6 +651,7 @@ exit /b %RC%
 
 
 SH_TEMPLATE = '''#!/usr/bin/env bash
+# Optional Vivado XSim fallback runner (server/workstation use; Part A defaults to WSL2 cocotb/Verilator)
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -405,7 +670,7 @@ VIVADO_BIN="${{VIVADO_BIN:-$(dirname "$(command -v vivado)")}}"
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Scaffold a DSP block across Stage 1 -> 2A -> 2C (run after Stage 0 SPEC.md approval)."
+        description="Scaffold a DSP block across Stage 1 -> 2A -> 2C (WSL2 cocotb/Verilator + XSim fallback)."
     )
     parser.add_argument("--block", required=True, help="Snake_case block name (e.g. my_filter)")
     parser.add_argument("--repo", default=".", help="Target repository root path")
@@ -429,6 +694,7 @@ def main() -> int:
         repo / "python" / f"{block}_golden.py": GOLDEN_TEMPLATE.format(block=block),
         repo / "python" / f"generate_{block}_vectors.py": VECTORS_TEMPLATE.format(block=block),
         repo / "rtl" / f"{block}.sv": RTL_TEMPLATE.format(block=block, magic=raw_magic, magic_hex=magic_hex),
+        repo / "sim" / "cocotb" / f"test_{block}_cocotb.py": COCOTB_TEMPLATE.format(block=block, magic_hex=magic_hex),
         repo / "tb" / f"tb_{block}.sv": TB_TEMPLATE.format(block=block, magic_hex=magic_hex),
         repo / "sim" / f"run_sim_{block}.bat": BAT_TEMPLATE.format(block=block),
         repo / "sim" / f"run_sim_{block}.sh": SH_TEMPLATE.format(block=block),

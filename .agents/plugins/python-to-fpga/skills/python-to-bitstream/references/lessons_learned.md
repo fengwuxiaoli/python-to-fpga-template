@@ -1,6 +1,6 @@
 # Lessons Learned Catalog (Python -> RTL -> Bitstream)
 
-Every entry below records a real failure mode encountered during an end-to-end 245.761 MHz Zynq UltraScale+ (`xczu9eg`) FPGA design and distilled into a concrete gate rule.
+Every entry below records a real failure mode encountered during ZCU102 (`xczu9eg` @ `245.761 MHz`) and VCU118 (`xcvu9p` @ `491.52 MHz`) FPGA builds plus WSL2 Verilator/`cocotb` verification, distilled into concrete gate rules.
 
 ---
 
@@ -112,16 +112,16 @@ Every entry below records a real failure mode encountered during an end-to-end 2
 
 ---
 
-## L11 — Dynamic PS `pl_clk0` Query & Implementation-Only CDC XDC
-- **Stage & Trigger:** **Stage 2E-2 / 2E-3** when wiring `clk_wiz` to `zynq_ultra_ps_e/pl_clk0` and constraining async clock crossings + global resets.
+## L11 — Dynamic PS `pl_clk0` Query & Implementation-Only Scoped CDC Constraints
+- **Stage & Trigger:** **Stage 2E-2 / 2E-3** when wiring `clk_wiz` to `zynq_ultra_ps_e/pl_clk0` and constraining clock crossings + global resets.
 - **Failure Mode & Cost:**
   1. Hardcoding `CONFIG.PRIM_IN_FREQ 100.0` mismatches actual ZCU102 `pl_clk0` (`99.99 MHz`), triggering Clock Wizard DRC errors.
-  2. Placing `set_clock_groups -asynchronous` referencing OOC IP internal clock pins inside default constraints triggers `CRITICAL WARNING` during OOC or pre-link synthesis because those OOC pins are black boxes until link.
-  3. Letting a global PL reset fan out across 10,000+ flip-flops over a single `BUFG` creates catastrophic hold/setup violations during `route_design`.
+  2. Placing CDC constraints referencing OOC IP internal clock pins inside default constraints triggers `CRITICAL WARNING` during OOC or pre-link synthesis because those OOC pins are black boxes until link.
+  3. Applying blanket `set_clock_groups -asynchronous` silences `report_clock_interaction` (see `L19`), and forcing `FORCE_MAX_FANOUT` on cross-SLR BD reset nets can degrade timing (see `L24`).
 - **Preventive Pattern:**
   - Read `set pl0_mhz [expr {[get_property CONFIG.FREQ_HZ [get_bd_pins ps8/pl_clk0]] / 1.0e6}]` dynamically in Tcl.
-  - Keep inter-domain `set_clock_groups -asynchronous`, `CLOCK_DELAY_GROUP`, and reset fanout bounds (`MAX_FANOUT_MODE CLOCK_REGION`, `FORCE_MAX_FANOUT 256` on `rst_*/peripheral_aresetn`) inside a separate `impl_cdc.xdc` tagged `set_property USED_IN {implementation} [get_files *impl_cdc.xdc]`.
-- **Verification Check:** Inspect synthesis logs (`0` missing-clock warnings) and `report_clock_interaction` / `report_bus_skew` after `route_design`.
+  - Keep scoped CDC constraints (`ASYNC_REG`, `set_max_delay -datapath_only`, `set_bus_skew`, `XPM_CDC`) and any **local** SLR-scoped reset fanout bounds inside a separate `impl_cdc.tcl`/`.xdc` tagged both `USED_IN {implementation}` and `PROCESSING_ORDER LATE` (see `L19`, `L22`, `L24`).
+- **Verification Check:** Inspect synthesis logs (`0` missing-clock warnings) and post-opt / post-route `report_clock_interaction` + `report_cdc` + `check_timing`.
 
 ---
 
@@ -146,3 +146,136 @@ Every entry below records a real failure mode encountered during an end-to-end 2
   - Extract `<name>.bit` + `psu_init.tcl` from `.xsa` in `jtag_bringup.tcl` and run the mandatory sequence: `rst -system` -> `psu_init` -> `fpga -no-revision-check` -> `psu_post_config` -> `psu_ps_pl_isolation_removal` -> `psu_ps_pl_reset_config`.
   - Split bench bring-up into **Phase 1** (standalone board: JTAG/XSDB/DMA loopback + `VERSION` check) before **Phase 2** (external cables/RF/PHY links).
 - **Verification Check:** `VERSION` readback over XSDB returns the exact `0x46495231` ASCII magic ID before touching external bench hardware.
+
+
+---
+
+## L14 — Local PC Vivado OOM/Crash Risk & Strict Part A / Part B Split
+- **Stage & Trigger:** **All Stages** when running large multi-SLR Vivado synthesis/P&R (`xcvu9p`, thousands of DSPs) or heavy XSim workloads on a laptop or low-RAM local PC.
+- **Failure Mode & Cost:** Vivado multi-threaded P&R and GUI/XSim exhaust workstation RAM/pagefile, causing OS freezes, hard crashes, lost work, and wasted hours waiting on slow runs for bugs that could be caught locally in seconds.
+- **Preventive Pattern:**
+  - Split the workflow into **Part A (Local WSL2 Open-Source Frontend: `Stage 1 -> 2D`)** and **Part B (Headless Linux Vivado Server: `Stage 2E -> 2F`)**.
+  - Never invoke `vivado`, `xvlog`, `xelab`, or `xsim` on the local laptop/PC; use `uv` + `Verilator` + `cocotb` + `pytest` in WSL2 (`Part A`) and stop at a clean **Handover Checkpoint** for the server (`Part B`).
+- **Verification Check:** Confirm zero local `vivado`/`xsim` processes are started and the entire Part A regression passes via a single script (e.g. `./sim/run_wsl_verilator_suite.sh`).
+
+---
+
+## L15 — Verilator 5.x (`5.020` & `5.054`) & IEEE 1800-2017 RTL/TB Portability
+- **Stage & Trigger:** **Stage 2A / 2B / 2C** when writing RTL and self-checking testbenches verified in Verilator (`5.020` and `5.054`) locally and synthesized in Vivado / cross-checked in XSim.
+- **Failure Mode & Cost:**
+  1. Single-level `'{default: '0}` on multi-dimensional unpacked/packed arrays, default values on module `input` ports, or leaving unused sub-module output ports unconnected/unterminated triggers Verilator `-Wall` errors or synthesis/lint mismatches.
+  2. Behavioral `for` loops inside clocked logic driving packed-to-unpacked pipelines can trigger `%Error-BLKLOOPINIT` in Verilator.
+  3. Driving SV testbench signals with plain nonblocking `<=` on `@(posedge clk)` under Verilator `--timing` (`INITIALDLY`) causes 1-cycle handshake skew vs. XSim (and Verilator `5.020` can mis-order certain TB events relative to `5.054` and XSim).
+  4. Connecting a narrower TB signal to a wider DUT port silently zero-extends in Verilator while leaving upper bits `Z` in XSim, hiding broken testbenches across simulators.
+- **Preventive Pattern:**
+  - Use explicit nested IEEE 1800-2017 initializers on multi-dimensional arrays (e.g., `'{default: '{default: 16'sd0}}`), never put default values on module `input` ports, and assign unused outputs cleanly (`always_comb` zero-fill or explicit `.port ()`).
+  - Move multi-lane pipelined `for` loops inside `generate` blocks (`genvar`), keeping RTL identically cycle-exact in both Verilator and Vivado.
+  - Drive DUT inputs cleanly on `@(negedge clk)` or with `<= #1ps` when triggered by `@(posedge clk)` (or via clocked staging registers / `cocotb` `RisingEdge` drivers), and sample outputs on `@(posedge clk)`.
+  - Match every TB signal width **exactly** to its connected DUT port width.
+- **Verification Check:** `verilator --lint-only -Wall --sv --timing` exits `0` on `rtl/*.sv` + `vivado/*_bd_wrapper.v` (both `5.054` and `5.020` where available), and every Stage 2C/2D testbench passes identically in Verilator and `cocotb`.
+
+---
+
+## L16 — WSL2 Native-FS Build Isolation (`~/fpga_wsl_work`) & Clean Repo Hygiene
+- **Stage & Trigger:** **Stage 1 / 2C / 2D** when running Python, `pytest`, Verilator, or `cocotb` in WSL2 against a Windows-hosted repo (`C:\repo\<project>` -> `/mnt/c/repo/<project>`).
+- **Failure Mode & Cost:** Compiling C++/Verilator `obj_dir`s or virtual environments over `/mnt/c` suffers severe 9P filesystem overhead, triggers OneDrive sync contention if placed under OneDrive, and litters the Git workspace with `__pycache__`, `.pytest_cache`, `obj_dir`, `.vcd`, `.fst`, and `cocotb` `results.xml` files.
+- **Preventive Pattern:**
+  - Keep the Git repo on a clean local non-OneDrive ASCII Windows path (`C:\repo\<project>`).
+  - Create `.venv`, Verilator `obj_dir` (`--Mdir`), `cocotb` `build_dir`/`test_dir` (`COCOTB_WORK_DIR`), `pytest` cache (`-o cache_dir=...`), and optional waveform dumps exclusively on native WSL2 storage (`~/fpga_wsl_work/...`).
+  - Export `PYTHONDONTWRITEBYTECODE=1` and run Python with `-B`.
+- **Verification Check:** Run `find . -maxdepth 4 -not -path './.git/*' \( -name __pycache__ -o -name .pytest_cache -o -name obj_dir -o -name results.xml -o -name '*.vcd' -o -name '*.fst' \)` and confirm **empty** output before server handover.
+
+---
+
+## L17 — Scoped `current_instance` Vivado Implementation Constraints
+- **Stage & Trigger:** **Stage 2E-2 / 2E-3** when applying `impl_cdc.xdc` or Pblock/fanout/SLL constraints across large multi-SLR UltraScale+ Block Designs.
+- **Failure Mode & Cost:** Multiple global `get_cells -hier -filter ...` and `get_pins -hier -filter ...` queries scan hundreds of thousands of BD hierarchy leaf objects sequentially, adding huge Tcl runtime overhead or causing memory spikes during `opt_design` / `place_design`.
+- **Preventive Pattern:**
+  - Dynamically locate the top core instance once, switch Tcl scope with `current_instance $core_path` (with safe fallback restoration to top `current_instance`), and query local pins/cells relative to that instance.
+  - Keep `USER_CLOCK_ROOT`, explicit SLR `IS_SOFT FALSE` Pblocks, `USER_SLL_REG TRUE`, and `FORCE_MAX_FANOUT` constraints cleanly isolated in implementation-only XDC/Tcl (`USED_IN implementation`).
+- **Verification Check:** Validate Tcl brace/bracket balance locally in Part A (`{`, `}`, `[`, `]`), then inspect Vivado `opt_design`/`place_design` logs on the server to confirm zero `CRITICAL WARNING` unmatched-constraint messages and fast constraint application.
+
+---
+
+## L18 — Standardized Server Handover Pack & Automated Report Sign-Off
+- **Stage & Trigger:** **Stage 2D -> 2E Handover** and **Part B -> Part A Closed-Loop Return**.
+- **Failure Mode & Cost:** Ad-hoc zip transfers or manually skimming multi-thousand-line Vivado reports misses `TNS != 0`, unrouted nets, `WPWS < 0`, latch warnings, or DRC errors—or causes colleagues to ship gigabytes of `.dcp` checkpoints back when only timing path reports are needed.
+- **Preventive Pattern:**
+  - Ship a turnkey `vivado/run_server_<board>.sh` (`all|ooc|synth|impl|bitstream|reports`), `docs/SERVER_HANDOVER.md`, LF line endings on `.sh` files, and `python/parse_vivado_reports.py --strict`.
+  - Refuse `.bit`/`.xsa` acceptance unless `--strict` reports `SIGNOFF_PASS=True` (`WNS >= 0`, `TNS = 0`, `WHS >= 0`, `THS = 0`, `WPWS >= 0`, `0` routing errors, `0` DRC errors).
+  - On timing failure, return only the lightweight `$FPGA_BUILD_DIR/reports/` folder back to Part A for offline RTL/XDC fixes and WSL2 re-verification.
+- **Verification Check:** Test `parse_vivado_reports.py` locally against saved sample/baseline `reports/` directories before server handover.
+
+---
+
+## L19 — No Blanket `set_clock_groups -asynchronous` — Scoped CDC & Early Signoff Gates
+- **Stage & Trigger:** **Stage 2E-2 / 2E-3** on any multi-clock FPGA design containing async FIFOs, Gray-coded pointers, or handshake-latched control/telemetry buses between active fabric domains.
+- **Failure Mode & Cost:** A blanket `set_clock_groups -asynchronous` silences Vivado's `report_clock_interaction` and hides unguarded or over-skewed multi-bit CDC crossings until rare silicon/bench failures occur.
+- **Preventive Pattern:**
+  - Prefer `XPM_CDC`/`XPM_FIFO` macros or explicit scoped per-instance Tcl constraints (`ASYNC_REG TRUE`, `set_max_delay -datapath_only <min(src_T, dst_T)>`, and `set_bus_skew <src_T>` on Gray pointer buses).
+  - Run `report_clock_interaction` as a hard error gate right after `opt_design` (`STEPS.OPT_DESIGN.TCL.POST`) so unsafe crossings fail in minutes, and re-verify post-route alongside `check_timing` (`no_clock == 0`, `unconstrained_internal_endpoints == 0`) and `report_cdc -details`.
+- **Verification Check:** Post-opt and post-route `clock_interaction` reports show `0` `(unsafe)` pairs and `check_timing` reports `0` unconstrained endpoints.
+
+---
+
+## L20 — Incremental Post-Route `timing_closure.tcl` & Selectable Implementation Profiles
+- **Stage & Trigger:** **Stage 2E-3** when high CLB density (`> 85%`) or small RTL changes leave `WNS` slightly negative after routing.
+- **Failure Mode & Cost:** Hardcoding a single `impl_1` directive set and discarding `placed.dcp` forces full 60–90 minute re-synthesis/re-placement cycles for small negative slack (`-0.02` to `-0.15 ns`).
+- **Preventive Pattern:**
+  - Expose selectable `default` / `aggressive` / `congestion` (`AltSpreadLogic_high` + `AlternateCLBRouting`) implementation profiles and save `placed.dcp` in addition to `post_synth.dcp` and `post_route.dcp`.
+  - Provide a standalone `timing_closure.tcl` that opens `post_route.dcp` and loops `phys_opt_design` (`AggressiveExplore`, `AggressiveFanoutOpt`, `AlternateFlowWithRetiming`) interleaved with `route_design -tns_cleanup`.
+  - Offer an opt-in `FLATTEN_HIERARCHY=none` knob on core OOC synthesis runs to benchmark readability and control-enable fanout.
+- **Verification Check:** `timing_closure.tcl` parses cleanly in static Tcl checks and closes timing or updates reports/checkpoints without rebuilding upstream synthesis.
+
+---
+
+## L21 — Automated Repo Hygiene Gate & Forensically Traceable Bring-Up Guardrails
+- **Stage & Trigger:** **All Stages** (`Stage 0` pre-sim/pre-build) and **Stage 2F** hardware bring-up.
+- **Failure Mode & Cost:** Manual hygiene checks miss stray `.Xil`/`xsim.dir`/`__pycache__` dirs, hardcoded local user paths (`C:\Users\...`, `/home/...`), secrets/FlexLM keys, broken Markdown links, or mismatched bitstreams vs. software CSR maps; transient console logs vanish when an unclocked AXI transaction hangs the PS.
+- **Preventive Pattern:**
+  - Gate WSL2 suites, regression runners, and Vivado build wrappers with a fast stdlib-only `scripts/check_repo.py` checking stray artifacts, local paths, secrets, Markdown links, JSON/Python/Tcl/shell syntax, and RTL manifest sync.
+  - Validate the `.hwh` XML memory map and IRQ wiring **before** downloading an overlay or touching MMIO (with an explicit opt-in legacy flag for older bitstreams).
+  - Write `fsync()`'d JSONL `before` / `after` / `failed` records (`startup.jsonl`) around every hardware boundary so a hung AXI read leaves a durable `before` record.
+- **Verification Check:** `scripts/check_repo.py` exits `0` cleanly, and off-hardware `pytest` guardrails verify both valid/invalid `.hwh` rejection and `startup.jsonl` persistence on simulated exceptions.
+
+---
+
+## L22 — Vivado 2026.1 Sign-Off, XDC Ordering & Split Checkpoint Pitfalls
+- **Stage & Trigger:** **Stage 2E-2 / 2E-3** when running Vivado 2026.1 batch builds, timing sign-off Tcl, and multi-hour non-project P&R flows.
+- **Failure Mode & Cost:**
+  1. `get_timing_paths -pulse_width` is rejected in Vivado 2026.1 (`Common 17-170`), aborting sign-off scripts before metrics print; a fail-open parser that treats empty `WPWS`/`TPWS` strings as passing silently ships bad clocks.
+  2. Implementation CDC Tcl/XDC without explicit `PROCESSING_ORDER LATE` (or external input clock definitions without `EARLY`) can evaluate before generated IP clocks exist, silently skipping constraints.
+  3. Leaving `synth_1` open when launching `impl_1` in the same session holds memory and can interfere with clean checkpoint handoffs.
+  4. Monolithic `opt -> place -> phys_opt -> route -> signoff` runs waste full re-placement time and peak RAM when iterating post-place diagnostics or post-route directives.
+- **Preventive Pattern:**
+  - Parse `WPWS` and `TPWS` directly from `report_timing_summary` and **fail closed** if either value is missing/unparsed or negative.
+  - Explicitly set `set_property PROCESSING_ORDER LATE` on implementation CDC Tcl/XDC (and `EARLY` on external primary clock definitions where needed).
+  - Call `close_design` after saving `post_synth.dcp` and synth reports before launching `impl_1`.
+  - Support split non-project checkpoint modes (`place` = `opt` + `place`; `finish` = `physopt` + `route` + `signoff`) plus an opt-out switch (e.g., `FPGA_GROUP_REPORT=0`) to skip heavy `report_failing_groups` diagnostics when host RAM is tight.
+- **Verification Check:** Confirm sign-off fails if `WPWS`/`TPWS` are absent from a synthetic report, and confirm `PROCESSING_ORDER` is set cleanly on all CDC/clock constraint files.
+
+---
+
+## L23 — Persistent Windows Build Directories & Dual-Environment Part B Guardrails
+- **Stage & Trigger:** **Stage 2E / 2F** when running Vivado 2026.1 Part B locally on Windows alongside a WSL2 Part A workflow.
+- **Failure Mode & Cost:**
+  1. Storing persistent `.dcp` checkpoints and build trees in Windows `%TEMP%` risks silent deletion by Windows Storage Sense between `place`, `finish`, and `bitstream` runs.
+  2. Sharing 32 GB host RAM between a live WSL2 VM (up to its `.wslconfig` `memory=` limit) and an `xcvu9p`/`xczu9eg` Vivado P&R run — or overlapping two board builds — triggers thrashing or OOM crashes.
+- **Preventive Pattern:**
+  - On Windows, default `FPGA_BUILD_DIR` to a short persistent out-of-tree path outside the repo, OneDrive, and `%TEMP%` (e.g., `C:\fpga_build\<project>`). Keep `/tmp/<project>` or `/scratch/...` on Linux servers.
+  - Require explicit user go-ahead before every local Part B (`2E-2`/`2E-3`/`2F`) run. Check free host RAM, warn when another Vivado process or WSL2 VM is active, and run `wsl --shutdown` before heavy P&R unless WSL work must stay running.
+- **Verification Check:** Runner refuses build paths inside the repo or OneDrive, prints RAM/WSL/Vivado warnings pre-flight, and defaults away from `%TEMP%` on Windows.
+
+---
+
+## L24 — Cross-SLR Reset Fanout & External `BUFG_GT -> MMCM` Clocking
+- **Stage & Trigger:** **Stage 2E-2 / 2E-3** on multi-SLR UltraScale+ (`xcvu9p`) high-frequency designs (`~400–500 MHz`) or boards feeding an MMCM/`clk_wiz` from an external RF reference clock via `BUFG_GT`.
+- **Failure Mode & Cost:**
+  1. Applying `MAX_FANOUT_MODE CLOCK_REGION` / `FORCE_MAX_FANOUT` to a top-level BD cross-SLR reset net forces replication into suboptimal SLRs (observed `-0.482 ns` setup regressions on VCU118 when SLR2 replicas were driven from SLR1).
+  2. Unpinned clock roots or unconstrained programming delays on `~500 MHz` multi-SLR clocks amplify hold/setup clock skew across SLR boundaries.
+  3. Driving `clk_wiz` directly from `BUFG_GT/BUFG_GT_O` with the default buffered input source causes clock-buffer DRC errors.
+- **Preventive Pattern:**
+  - Do **not** apply `MAX_FANOUT_MODE CLOCK_REGION` or `FORCE_MAX_FANOUT` to top-level BD cross-SLR reset nets; register local resets per SLR and apply fanout bounds **only** to those local reset nets.
+  - On multi-SLR high-speed clocks, evaluate pinning `USER_CLOCK_ROOT` and bounding `USER_MAX_PROG_DELAY` alongside explicit SLR Pblocks.
+  - When feeding `clk_wiz`/MMCM from `BUFG_GT`, set `CONFIG.PRIM_SOURCE {No_buffer}` on the Clock Wizard IP and apply `CLOCK_DEDICATED_ROUTE ANY_CMT_COLUMN` inside an implementation-only XDC (`USED_IN {implementation}`).
+- **Verification Check:** Inspect `report_utilization -slr`, clock skew histograms, and DRC/clocking warnings post-place and post-route (`0` clock-routing errors).

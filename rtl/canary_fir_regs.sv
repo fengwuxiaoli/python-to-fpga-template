@@ -18,8 +18,11 @@ module canary_fir_regs #(
   input  logic [7:0]  s_axil_awaddr,
   input  logic        s_axil_awvalid,
   output logic        s_axil_awready,
+  // Register map consumes only the low 16 data bits and byte strobes [1:0].
+  // verilator lint_off UNUSEDSIGNAL
   input  logic [31:0] s_axil_wdata,
   input  logic [3:0]  s_axil_wstrb,
+  // verilator lint_on UNUSEDSIGNAL
   input  logic        s_axil_wvalid,
   output logic        s_axil_wready,
   output logic [1:0]  s_axil_bresp,
@@ -54,8 +57,13 @@ module canary_fir_regs #(
 
   logic        aw_seen_q, w_seen_q;
   logic [7:0]  aw_addr_q;
-  logic [31:0] w_data_q;
-  logic [3:0]  w_strb_q;
+  logic [15:0] w_data_lo_q;
+  logic [1:0]  w_strb_lo_q;
+  logic [7:0]  wr_addr_mux;
+  logic [15:0] wr_data_lo_mux;
+  logic [1:0]  wr_strb_lo_mux;
+  logic [2:0]  wr_coeff_idx;
+  logic [2:0]  rd_coeff_idx;
 
   logic               bypass_en_q;
   logic               ovf_sticky_q;
@@ -72,14 +80,19 @@ module canary_fir_regs #(
   assign s_axil_bresp   = 2'b00;
   assign s_axil_arready = !s_axil_rvalid;
   assign s_axil_rresp   = 2'b00;
+  assign wr_addr_mux    = aw_seen_q ? aw_addr_q : s_axil_awaddr;
+  assign wr_data_lo_mux = w_seen_q  ? w_data_lo_q : s_axil_wdata[15:0];
+  assign wr_strb_lo_mux = w_seen_q  ? w_strb_lo_q : s_axil_wstrb[1:0];
+  assign wr_coeff_idx   = wr_addr_mux[4:2] - 3'b100;
+  assign rd_coeff_idx   = s_axil_araddr[4:2] - 3'b100;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       aw_seen_q     <= 1'b0;
       w_seen_q      <= 1'b0;
       aw_addr_q     <= 8'd0;
-      w_data_q      <= 32'd0;
-      w_strb_q      <= 4'd0;
+      w_data_lo_q   <= 16'd0;
+      w_strb_lo_q   <= 2'd0;
       s_axil_bvalid <= 1'b0;
       s_axil_rvalid <= 1'b0;
       s_axil_rdata  <= 32'd0;
@@ -101,26 +114,22 @@ module canary_fir_regs #(
       end
       if (s_axil_wvalid && s_axil_wready) begin
         w_seen_q <= 1'b1;
-        w_data_q <= s_axil_wdata;
-        w_strb_q <= s_axil_wstrb;
+        w_data_lo_q <= s_axil_wdata[15:0];
+        w_strb_lo_q <= s_axil_wstrb[1:0];
       end
 
       if ((aw_seen_q || (s_axil_awvalid && s_axil_awready)) &&
           (w_seen_q  || (s_axil_wvalid  && s_axil_wready))  && !s_axil_bvalid) begin
-        automatic logic [7:0]  wr_addr = aw_seen_q ? aw_addr_q : s_axil_awaddr;
-        automatic logic [31:0] wr_data = w_seen_q  ? w_data_q  : s_axil_wdata;
-        automatic logic [3:0]  wr_strb = w_seen_q  ? w_strb_q  : s_axil_wstrb;
-
-        case (wr_addr)
+        case (wr_addr_mux)
           8'h04: begin
-            if (wr_strb[0]) bypass_en_q <= wr_data[0];
+            if (wr_strb_lo_mux[0]) bypass_en_q <= wr_data_lo_mux[0];
           end
           8'h08: begin
-            if (wr_strb[0] && wr_data[0]) ovf_sticky_q <= ovf_pulse_i;
+            if (wr_strb_lo_mux[0] && wr_data_lo_mux[0]) ovf_sticky_q <= ovf_pulse_i;
           end
           8'h10, 8'h14, 8'h18, 8'h1C, 8'h20, 8'h24, 8'h28, 8'h2C: begin
-            if (wr_strb[1:0] == 2'b11) begin
-              coeff_q[(wr_addr - 8'h10) >> 2] <= signed'(wr_data[15:0]);
+            if (wr_strb_lo_mux == 2'b11) begin
+              coeff_q[wr_coeff_idx] <= signed'(wr_data_lo_mux);
             end
           end
           default: ;
@@ -141,8 +150,7 @@ module canary_fir_regs #(
           8'h04: s_axil_rdata <= {31'd0, bypass_en_q};
           8'h08: s_axil_rdata <= {31'd0, ovf_sticky_q};
           8'h10, 8'h14, 8'h18, 8'h1C, 8'h20, 8'h24, 8'h28, 8'h2C: begin
-            automatic logic [2:0] idx = 3'((s_axil_araddr - 8'h10) >> 2);
-            s_axil_rdata <= {{16{coeff_q[idx][15]}}, coeff_q[idx]};
+            s_axil_rdata <= {{16{coeff_q[rd_coeff_idx][15]}}, coeff_q[rd_coeff_idx]};
           end
           default: s_axil_rdata <= 32'd0;
         endcase

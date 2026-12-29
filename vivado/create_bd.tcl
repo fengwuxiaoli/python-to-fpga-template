@@ -23,6 +23,7 @@ lappend all_src $BD_WRAPPER_FILE
 add_files -norecurse $all_src
 add_files -fileset constrs_1 -norecurse [list "$script_dir/constraints.xdc" "$script_dir/impl_cdc.xdc"]
 set_property USED_IN {implementation} [get_files *impl_cdc.xdc]
+set_property PROCESSING_ORDER LATE [get_files *impl_cdc.xdc]
 update_compile_order -fileset sources_1
 
 # 2. Construct Block Design (`canary_fir_bd`)

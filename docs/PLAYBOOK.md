@@ -8,7 +8,7 @@ It was extracted from an end-to-end 5G NR O-RAN vDU design deployed on an AMD Zy
 
 ## 1. End-to-End Stage 0 → 2F Pipeline
 
-The core principle is **explicit Stage 0 specification agreement + strict fast-loop vs. slow-gate separation**: align on every requirement in `SPEC.md` before modeling, then catch 99% of arithmetic, FSM, and syntax bugs in seconds (`Stage 1`, `2B`, `2C`) before ever invoking Vivado block design synthesis or Place & Route (`2E-2`, `2E-3`).
+The core principle is **explicit Stage 0 specification agreement + strict fast-loop vs. slow-gate separation**: align on every requirement in `SPEC.md` before modeling, then catch arithmetic, FSM, and syntax bugs in seconds through the [open-source-first fast gates](OPEN_SOURCE_FIRST.md) before invoking Vivado block design synthesis or Place & Route (`2E-2`, `2E-3`). Vivado remains the authority for Xilinx physical implementation, constraints, timing, DRC, and release artifacts.
 
 ```mermaid
 flowchart TD
@@ -18,13 +18,15 @@ flowchart TD
     S1 --> GATE{"Human Approval Gate"}
     GATE -->|"Revise spec/fixed-point"| S1
     GATE -->|"Approved"| S2A["Stage 2A: Synthesizable SystemVerilog RTL"]
-    S2A --> S2B["Stage 2B: xvlog + synth_design -lint (~15-60 s)"]
+    S2A --> S2B["Stage 2B: Verilator lint + Yosys/Slang parse (seconds)"]
     S2B -->|"Lint Fail"| S2A
-    S2B -->|"0 Errors / 0 Latches"| S2C["Stage 2C: Unit XSim Co-Sim vs .mem (~10-45 s)"]
+    S2B -->|"0 Errors / 0 Latches"| S2C["Stage 2C: Cocotb/Verilator Co-Sim vs .mem"]
     S2C -->|"Bit Mismatch"| S2A
     S2C -->|"0 Mismatches"| S2D["Stage 2D: Top Integration XSim Smoke/Soak (~1-15 min)"]
     S2D -->|"Integration Fail"| S2A
-    S2D -->|"Pass"| S2E1["Stage 2E-1: Block OOC Synth Budget (~30 s-5 min)"]
+    S2D -->|"Pass"| S2E0["Stage 2E-0: Yosys xcup Resource Estimate (seconds)"]
+    S2E0 -->|"Budget Met"| S2E1["Stage 2E-1: Remote Vivado OOC Budget (~30 s-5 min)"]
+    S2E0 -->|"Budget Exceeded"| S2A
     S2E1 -->|"WNS < 0 or Resource Issue"| S2A
     S2E1 -->|"Budget Met"| S2E2["Stage 2E-2: IPI BD + Top Synth + OOC IP Cache"]
     S2E2 -->|"Build/Timing Fail"| S2E2_FIX["Fix Wrapper / CDC XDC / RTL"]
@@ -41,10 +43,10 @@ flowchart TD
 | **Stage 0** | Co-author [`SPEC.md`](../SPEC.md) (scope, target/clock/budget, math, fixed-point, interfaces/regmap, verification plan) from [`spec_template.md`](../.agents/plugins/python-to-fpga/skills/python-to-bitstream/references/spec_template.md) | Interactive / Collaborative | `0` open questions; **explicit mutual agreement on every item in `SPEC.md`** (`Status: APPROVED`) before any Python or RTL |
 | **Stage 1** | Float vs. fixed-point Python model + `$readmemh` vectors matching `SPEC.md` | `~1–15 s` | Numerical checks pass `SPEC.md` thresholds (`<= 1–2` LSB fixed-point error); **explicit human sign-off** before any RTL |
 | **Stage 2A** | Hand-authored, pipelined SV RTL (`rtl/*.sv`) + AXI4-Lite `VERSION` | Manual / `1–10 min` | Reset-free data delay lines, registered DSP/BRAM stages, skid buffers on async/subsystem ports |
-| **Stage 2B** | `xvlog -sv` + Vivado `synth_design -lint` | `~15–60 s` | `0` syntax errors, `0` latch inferences, `0` multi-driven nets; lints Verilog-2001 BD wrapper too |
-| **Stage 2C** | Per-block XSim co-simulation against `.mem` vectors | `~10–45 s` | `0` mismatches across randomized `tvalid` bubbles, `tready` stalls, and AXI-Lite config scenarios |
-| **Stage 2D** | Top-level XSim integration (short smoke first, full soak later) | `~1–15 min` | `0` mismatches end-to-end; never debug block arithmetic here—drop back to Stage 2C |
-| **Stage 2E-1** | Out-of-context (`-mode out_of_context`) block synthesis | `~30 s–5 min` | Meets target `WNS >= 0 ns`, expected `DSP48E2` / `SRLC16E` / `BRAM` inference confirmed |
+| **Stage 2B** | Warning-fatal Verilator lint; Yosys/Slang SystemVerilog parse | seconds | `0` undocumented warnings/errors, `0` latch inferences, `0` multi-driven nets; run Vivado lint at implementation milestones |
+| **Stage 2C** | Cocotb/Verilator co-simulation against `.mem` vectors | seconds to minutes | `0` mismatches across randomized `tvalid` bubbles, `tready` stalls, and AXI-Lite config scenarios; run XSim at milestones |
+| **Stage 2D** | Top-level co-simulation (short smoke first, full soak later) | `~1–15 min` | `0` mismatches end-to-end; never debug block arithmetic here—drop back to Stage 2C |
+| **Stage 2E-0/1** | Yosys `xcup` estimate, then remote Vivado OOC synthesis | seconds, then `~30 s–5 min` | Estimate stays within budget; Vivado meets `WNS >= 0 ns` and confirms `DSP48E2` / `SRLC16E` / `BRAM` inference |
 | **Stage 2E-2** | IPI Block Design + `create_bd_cell` + Top Synth (OOC IP cached) | `~5–30 min` | `validate_bd_design` clean; `impl_cdc.xdc` tagged `USED_IN implementation`; `post_synth.dcp` written |
 | **Stage 2E-3** | Checkpointed P&R (`opt_design`, `place_design`, `route_design`) | `~10–90 min` | `WNS >= 0`, `TNS = 0`, `WHS >= 0`, `THS = 0`, `WPWS >= 0`, 100% routed nets, `0` DRC errors |
 | **Stage 2F** | `write_bitstream` + `write_hw_platform -fixed -include_bit` + handoff docs | `~3–8 min` | Phase 1 JTAG/PS/AXI-Lite `VERSION` readback passes; Phase 2 external I/O/PHY bench passes; `sw/` register headers & [`INTEGRATION.md`](../INTEGRATION.md) (from [`integration_template.md`](../.agents/plugins/python-to-fpga/skills/python-to-bitstream/references/integration_template.md)) updated |

@@ -47,6 +47,7 @@ if {$step eq "synth" || $step eq "all"} {
   write_checkpoint      -force "$dcp_dir/post_synth.dcp"
   report_utilization    -file  "$rpt_dir/post_synth_util.rpt"
   report_timing_summary -file  "$rpt_dir/post_synth_timing.rpt"
+  close_design
 }
 
 if {$step eq "impl" || $step eq "bitstream" || $step eq "all"} {
@@ -58,9 +59,11 @@ if {$step eq "impl" || $step eq "bitstream" || $step eq "all"} {
     error "Implementation failed! Inspect runme.log in $BUILD_DIR/${DESIGN_NAME}.runs/impl_1"
   }
   open_run impl_1
-  write_checkpoint      -force "$dcp_dir/post_route.dcp"
-  report_utilization    -file  "$rpt_dir/post_route_util.rpt"
-  report_timing_summary -file  "$rpt_dir/post_route_timing.rpt"
+  write_checkpoint         -force "$dcp_dir/post_route.dcp"
+  report_utilization       -file  "$rpt_dir/post_route_util.rpt"
+  report_timing_summary    -file  "$rpt_dir/post_route_timing.rpt"
+  report_clock_interaction -file  "$rpt_dir/post_route_clock_interaction.rpt"
+  report_cdc -details      -file  "$rpt_dir/post_route_cdc.rpt"
 
   set wns [get_property STATS.WNS [get_runs impl_1]]
   set tns [get_property STATS.TNS [get_runs impl_1]]
@@ -69,6 +72,7 @@ if {$step eq "impl" || $step eq "bitstream" || $step eq "all"} {
   if {$wns < 0.0 || $whs < 0.0} {
     error "Timing closure failed (WNS=$wns, WHS=$whs)! Fix constraints or RTL before bitstream."
   }
+  close_design
 }
 
 if {$step eq "bitstream" || $step eq "all"} {
@@ -77,6 +81,7 @@ if {$step eq "bitstream" || $step eq "all"} {
   write_bitstream -force "$BUILD_DIR/${DESIGN_NAME}.bit"
   write_hw_platform -fixed -include_bit -force -file "$BUILD_DIR/${DESIGN_NAME}.xsa"
   puts "INFO: Generated $BUILD_DIR/${DESIGN_NAME}.bit and $BUILD_DIR/${DESIGN_NAME}.xsa"
+  close_design
 }
 
 close_project

@@ -1,0 +1,3 @@
+# Fast-gate Python dependencies. Resolve and lock exact versions in CI/release builds.
+cocotb>=2.0,<3
+cocotbext-axi>=0.1,<0.2
